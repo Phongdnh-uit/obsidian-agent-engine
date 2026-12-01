@@ -1,0 +1,80 @@
+version: "3"
+
+vars:
+  BINARY: wiki
+  BIN_DIR: bin
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo "0.1.0-dev"
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list 2>/dev/null || go-task --list
+
+  build:
+    desc: Build the wiki CLI binary into bin/wiki
+    cmds:
+      - mkdir -p {{.BIN_DIR}}
+      - go build -ldflags "-s -w -X main.version={{.VERSION}}" -o {{.BIN_DIR}}/{{.BINARY}} ./cmd/wiki
+
+  install:
+    desc: Install the wiki CLI binary into GOPATH/bin
+    cmds:
+      - go install -ldflags "-s -w -X main.version={{.VERSION}}" ./cmd/wiki
+
+  fmt:
+    desc: Format all Go source files
+    cmds:
+      - gofmt -s -w .
+
+  fmt:check:
+    desc: Verify all Go source files are formatted
+    cmds:
+      - |
+        UNFMT=$(gofmt -s -l .)
+        if [ -n "$UNFMT" ]; then
+          echo "Unformatted files:"
+          echo "$UNFMT"
+          exit 1
+        fi
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  lint:
+    desc: Run golangci-lint if available, otherwise fall back to go vet
+    cmds:
+      - |
+        if command -v golangci-lint >/dev/null 2>&1; then
+          golangci-lint run ./...
+        else
+          echo "golangci-lint not found; running go vet"
+          go vet ./...
+        fi
+
+  test:
+    desc: Run unit tests with race detector
+    cmds:
+      - go test -v -race ./...
+
+  test:cover:
+    desc: Run tests with coverage summary
+    cmds:
+      - go test -race -coverprofile=coverage.out ./...
+      - go tool cover -func=coverage.out
+
+  check:
+    desc: Run full verification suite (fmt, vet, lint, test)
+    deps:
+      - fmt:check
+      - vet
+      - lint
+      - test
+
+  clean:
+    desc: Remove build and coverage artifacts
+    cmds:
+      - rm -rf {{.BIN_DIR}} coverage.out

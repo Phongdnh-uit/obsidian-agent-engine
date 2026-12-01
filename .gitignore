@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local env
+.env
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
