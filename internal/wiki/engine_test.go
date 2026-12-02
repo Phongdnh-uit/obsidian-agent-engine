@@ -57,7 +57,13 @@ func TestIngestQueryAndDeleteSource(t *testing.T) {
 			case strings.Contains(req.Prompt, "Pick the"):
 				return "Audit Log\nPostgres\n", nil
 			case strings.Contains(req.Prompt, "Answer in the same language"):
-				return "Audit Log stores events in [[Postgres]].", nil
+				if strings.Contains(req.Prompt, "### [[") {
+					t.Errorf("query context should not wrap page headers in [[...]]: %s", req.Prompt)
+				}
+				if strings.Contains(req.Prompt, "Cite the source page for every claim as [[Page Title]]") {
+					t.Errorf("query prompt should not instruct [[Page Title]] citations")
+				}
+				return "Audit Log stores events in Postgres.", nil
 			default:
 				return "Audit Log Overview", nil
 			}
@@ -102,7 +108,7 @@ func TestIngestQueryAndDeleteSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
-	if !strings.Contains(qRes.Answer, "[[Postgres]]") || streamed.String() != qRes.Answer {
+	if !strings.Contains(qRes.Answer, "Postgres") || strings.Contains(qRes.Answer, "[[") || streamed.String() != qRes.Answer {
 		t.Fatalf("unexpected query result: %+v (streamed=%q)", qRes, streamed.String())
 	}
 

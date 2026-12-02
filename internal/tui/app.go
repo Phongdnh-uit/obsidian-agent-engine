@@ -14,7 +14,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"wiki-engine/internal/config"
 	"wiki-engine/internal/graph"
+	"wiki-engine/internal/llm"
 	"wiki-engine/internal/wiki"
 )
 
@@ -24,6 +26,7 @@ const (
 	tabBrowse activeTab = iota
 	tabChat
 	tabLint
+	tabSettings
 )
 
 // Async messages from background jobs and external processes.
@@ -53,10 +56,11 @@ type Model struct {
 	engine *wiki.Engine
 	graph  *graph.Graph
 
-	tab    activeTab
-	browse browseState
-	chat   chatState
-	lint   lintState
+	tab      activeTab
+	browse   browseState
+	chat     chatState
+	lint     lintState
+	settings settingsState
 
 	width  int
 	height int
@@ -95,6 +99,7 @@ func NewModel(eng *wiki.Engine) *Model {
 		browse:       newBrowseState(eng.Config.VaultDir),
 		chat:         newChatState(),
 		lint:         newLintState(),
+		settings:     newSettingsState(eng.Config),
 		spinner:      sp,
 		width:        100,
 		height:       32,
@@ -149,6 +154,9 @@ func (m *Model) isTextInputActive() bool {
 		return true
 	}
 	if m.tab == tabChat && m.chat.focus == focusChatInput {
+		return true
+	}
+	if m.tab == tabSettings && (m.settings.editing || m.settings.adding) {
 		return true
 	}
 	return false
@@ -320,6 +328,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "3":
 		m.tab = tabLint
 		return m, nil
+	case "4":
+		m.tab = tabSettings
+		return m, nil
 	}
 
 	switch m.tab {
@@ -329,6 +340,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleChatKey(key)
 	case tabLint:
 		return m.handleLintKey(key)
+	case tabSettings:
+		return m.handleSettingsKey(key)
 	}
 	return m, nil
 }
@@ -379,6 +392,10 @@ func (m *Model) handleTextInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.chat.input, cmd = m.chat.input.Update(msg)
 		return m, cmd
+	}
+
+	if m.tab == tabSettings {
+		return m.handleSettingsTextInput(msg)
 	}
 
 	return m, nil
@@ -877,6 +894,230 @@ func (m *Model) startSaveSynthesis(res wiki.QueryResult) tea.Cmd {
 	})
 }
 
+func (m *Model) startTestConnection(p config.Profile) tea.Cmd {
+	return m.startJob("test LLM", false, func(ctx context.Context, _ chan<- tea.Msg) (string, error) {
+		return testLLMConnection(ctx, p)
+	})
+}
+
+func (m *Model) handleSettingsTextInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.settings.adding {
+		presets := config.PresetNames()
+		switch key {
+		case "esc":
+			m.settings.cancelAddProfile()
+			return m, nil
+		case "tab", "right":
+			m.settings.presetIdx = (m.settings.presetIdx + 1) % len(presets)
+			return m, nil
+		case "shift+tab", "left":
+			m.settings.presetIdx = (m.settings.presetIdx - 1 + len(presets)) % len(presets)
+			return m, nil
+		case "enter":
+			name := strings.TrimSpace(m.settings.input.Value())
+			if name == "" {
+				m.notice = "profile name cannot be empty"
+				return m, nil
+			}
+			if _, exists := m.settings.settings.Profiles[name]; exists {
+				m.notice = fmt.Sprintf("profile %q already exists", name)
+				return m, nil
+			}
+			presetName := presets[m.settings.presetIdx%len(presets)]
+			p, _ := config.PresetProfile(presetName)
+			m.settings.settings.Profiles[name] = p
+			if err := config.SaveSettings(m.settings.settings); err != nil {
+				delete(m.settings.settings.Profiles, name)
+				m.notice = fmt.Sprintf("save failed: %v", err)
+				return m, nil
+			}
+			m.settings.cancelAddProfile()
+			m.settings.syncNames(name)
+			m.settings.loadFieldsFromSelected()
+			m.notice = fmt.Sprintf("added profile %q (%s)", name, presetName)
+			m.appendLog(m.notice)
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.settings.input, cmd = m.settings.input.Update(msg)
+		return m, cmd
+	}
+
+	if m.settings.editing {
+		switch key {
+		case "esc":
+			m.settings.cancelEditField()
+			return m, nil
+		case "enter":
+			m.settings.commitEditField()
+			return m, nil
+		case "ctrl+s":
+			m.settings.commitEditField()
+			m.saveSettingsDraft()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.settings.input, cmd = m.settings.input.Update(msg)
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+func (m *Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "ctrl+s":
+		m.saveSettingsDraft()
+		return m, nil
+	case "t":
+		if m.jobActive {
+			m.notice = "a job is still running (ctrl+x to cancel)"
+			return m, nil
+		}
+		p, _, err := m.settings.buildDraftProfile()
+		if err != nil {
+			m.notice = err.Error()
+			return m, nil
+		}
+		return m, m.startTestConnection(p)
+	case "v":
+		m.settings.revealKey = !m.settings.revealKey
+		return m, nil
+	case "tab":
+		if m.settings.focus == focusProfiles {
+			m.settings.focus = focusForm
+		} else {
+			m.settings.focus = focusProfiles
+		}
+		return m, nil
+	case "h", "left":
+		m.settings.focus = focusProfiles
+		return m, nil
+	case "l", "right":
+		m.settings.focus = focusForm
+		return m, nil
+	}
+
+	if m.settings.focus == focusProfiles {
+		switch key {
+		case "j", "down":
+			if m.settings.profileCursor < len(m.settings.names)-1 {
+				m.settings.profileCursor++
+				m.settings.loadFieldsFromSelected()
+			}
+		case "k", "up":
+			if m.settings.profileCursor > 0 {
+				m.settings.profileCursor--
+				m.settings.loadFieldsFromSelected()
+			}
+		case "enter":
+			sel := m.settings.selectedProfileName()
+			m.settings.settings.ActiveProfile = sel
+			if err := config.SaveSettings(m.settings.settings); err != nil {
+				m.notice = fmt.Sprintf("save failed: %v", err)
+				return m, nil
+			}
+			m.applyActiveProfile()
+			m.notice = fmt.Sprintf("active profile -> %s (%s)", sel, m.engine.Config.Model)
+			m.appendLog(m.notice)
+		case "a":
+			m.settings.startAddProfile()
+		case "d":
+			if len(m.settings.names) <= 1 {
+				m.notice = "cannot delete the last remaining profile"
+				return m, nil
+			}
+			sel := m.settings.selectedProfileName()
+			m.confirm = &confirmModal{
+				message: fmt.Sprintf("Delete profile %q?", sel),
+				onYes: func(m *Model) tea.Cmd {
+					delete(m.settings.settings.Profiles, sel)
+					wasActive := m.settings.settings.ActiveProfile == sel
+					if wasActive {
+						m.settings.settings.ActiveProfile = m.settings.settings.ProfileNames()[0]
+					}
+					if err := config.SaveSettings(m.settings.settings); err != nil {
+						m.notice = fmt.Sprintf("save failed: %v", err)
+						return nil
+					}
+					m.settings.syncNames(m.settings.settings.ActiveProfile)
+					m.settings.loadFieldsFromSelected()
+					if wasActive {
+						m.applyActiveProfile()
+					}
+					m.notice = fmt.Sprintf("deleted profile %q", sel)
+					m.appendLog(m.notice)
+					return nil
+				},
+			}
+		}
+		return m, nil
+	}
+
+	// Right pane: form navigation and editing.
+	switch key {
+	case "j", "down":
+		if m.settings.fieldCursor < fieldCount-1 {
+			m.settings.fieldCursor++
+		}
+	case "k", "up":
+		if m.settings.fieldCursor > 0 {
+			m.settings.fieldCursor--
+		}
+	case "i", "enter":
+		m.settings.startEditField()
+	}
+	return m, nil
+}
+
+func (m *Model) saveSettingsDraft() {
+	p, vaultDir, err := m.settings.buildDraftProfile()
+	if err != nil {
+		m.notice = err.Error()
+		return
+	}
+	sel := m.settings.selectedProfileName()
+	m.settings.settings.Profiles[sel] = p
+	m.settings.settings.VaultDir = vaultDir
+	if err := config.SaveSettings(m.settings.settings); err != nil {
+		m.notice = fmt.Sprintf("save failed: %v", err)
+		return
+	}
+	m.settings.dirty = false
+	if sel == m.settings.settings.ActiveProfile {
+		m.applyActiveProfile()
+		m.notice = fmt.Sprintf("saved & applied %q (%s)", sel, p.Model)
+	} else {
+		m.notice = fmt.Sprintf("saved profile %q (press Enter on profile to activate)", sel)
+	}
+	m.appendLog(m.notice)
+}
+
+func (m *Model) applyActiveProfile() {
+	activeName := m.settings.settings.ActiveProfile
+	p := m.settings.settings.Active()
+
+	vaultDir := m.engine.Config.VaultDir
+	vaultChanged := false
+	if v := strings.TrimSpace(m.settings.settings.VaultDir); v != "" && v != vaultDir {
+		if info, err := os.Stat(v); err == nil && info.IsDir() {
+			vaultDir = v
+			vaultChanged = true
+		}
+	}
+
+	newCfg := config.FromProfile(activeName, p, vaultDir)
+	m.engine.Config = newCfg
+	m.engine.LLM = llm.NewOpenAIClient(newCfg.ChatCompletionsURL(), newCfg.Model, newCfg.APIKey, newCfg.Timeout)
+
+	if vaultChanged {
+		m.browse = newBrowseState(vaultDir)
+		m.reloadVault()
+	}
+}
+
 // ---------------------------------------------------------------- rendering
 
 func (m *Model) View() string {
@@ -903,6 +1144,8 @@ func (m *Model) View() string {
 		body = m.chat.render(m.width, bodyH)
 	case tabLint:
 		body = m.lint.render(m.width, bodyH)
+	case tabSettings:
+		body = m.settings.render(m.width, bodyH)
 	}
 
 	parts := []string{header, body}
@@ -934,6 +1177,7 @@ func (m *Model) renderHeader() string {
 		tabBtn(tabBrowse, "1 Browse"),
 		tabBtn(tabChat, "2 Chat"),
 		tabBtn(tabLint, "3 Lint"),
+		tabBtn(tabSettings, "4 Settings"),
 	)
 	meta := styleHeaderMeta.Render(fmt.Sprintf("%s · %d pages", m.engine.Config.Model, m.lint.report.Total))
 	gap := max(1, m.width-lipgloss.Width(left)-lipgloss.Width(meta))
@@ -1014,6 +1258,14 @@ func (m *Model) contextHint() string {
 		return styleMuted.Render("i type · h/l pane · j/k scroll · y/Y yank · Enter open page · s save · c clear · ? help")
 	case tabLint:
 		return styleMuted.Render("j/k move · a/o/b filter · Enter jump · y yank · e edit · r rescan · ? help")
+	case tabSettings:
+		if m.settings.adding {
+			return styleAccent.Render("ADD PROFILE: type name · Tab preset · Enter add · Esc cancel")
+		}
+		if m.settings.editing {
+			return styleAccent.Render("EDIT: Enter commit · ctrl+s save & apply · Esc cancel")
+		}
+		return styleMuted.Render("h/l pane · j/k move · Enter activate/edit · a add · d del · v key · ctrl+s save · t test")
 	}
 	return ""
 }
@@ -1029,7 +1281,7 @@ func (m *Model) renderConfirmModal() string {
 func (m *Model) helpContent() string {
 	return strings.Join([]string{
 		styleAccent.Bold(true).Render("Global (Normal mode)"),
-		"  1 / 2 / 3        Chuyển tab: Browse (1), Chat (2), Lint (3)",
+		"  1 / 2 / 3 / 4    Chuyển tab: Browse (1), Chat (2), Lint (3), Settings (4)",
 		"  L                Bật/tắt Log Drawer xem tiến trình job chạy ngầm",
 		"  ctrl+x           Hủy job LLM/ingest đang chạy mà không thoát TUI",
 		"  ?  (hoặc F1)     Mở/đóng bảng hướng dẫn này (F1 dùng được cả khi đang gõ)",
@@ -1063,6 +1315,15 @@ func (m *Model) helpContent() string {
 		"  Enter            Nhảy thẳng tới trang tương ứng trong Tab 1 (Browse)",
 		"  y / Y            Yank [[Title]] hoặc đường dẫn file",
 		"  e / r            Mở trang trong $EDITOR / Quét lại đồ thị",
+		"",
+		styleAccent.Bold(true).Render("Tab 4 · Settings (Cấu hình LLM ~/.config/wiki/settings.json)"),
+		"  h/l, Tab         Chuyển focus giữa danh sách Profiles và Form cấu hình",
+		"  Enter (Profiles) Kích hoạt profile đang chọn & áp dụng ngay vào engine",
+		"  a / d            Thêm profile mới (chọn preset bằng Tab) / Xóa profile",
+		"  i / Enter (Form) Sửa trường đang chọn (Esc hủy, Enter xác nhận)",
+		"  v                Hiện/ẩn API Key",
+		"  ctrl+s           Lưu vào ~/.config/wiki/settings.json & áp dụng ngay",
+		"  t                Kiểm tra kết nối tới endpoint LLM hiện tại",
 	}, "\n")
 }
 

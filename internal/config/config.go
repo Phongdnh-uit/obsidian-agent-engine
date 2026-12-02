@@ -20,13 +20,14 @@ const (
 
 // Config holds runtime configuration for the wiki engine.
 type Config struct {
-	VaultDir    string
-	LLMURL      string
-	Model       string
-	APIKey      string
-	MaxChars    int
-	Timeout     time.Duration
-	Concurrency int
+	VaultDir      string
+	ActiveProfile string
+	LLMURL        string
+	Model         string
+	APIKey        string
+	MaxChars      int
+	Timeout       time.Duration
+	Concurrency   int
 }
 
 // WikiDir returns the path to 20-wiki inside the vault.
@@ -49,57 +50,109 @@ func (c Config) ChatCompletionsURL() string {
 	return strings.TrimRight(c.LLMURL, "/") + "/chat/completions"
 }
 
-// Load resolves the vault directory, loads .env files (without overriding real
-// environment variables), and constructs a Config.
+// ModelsURL returns the OpenAI-compatible models listing endpoint.
+func (c Config) ModelsURL() string {
+	return strings.TrimRight(c.LLMURL, "/") + "/models"
+}
+
+// FromProfile builds a Config from an explicit profile and vault directory.
+func FromProfile(profileName string, p Profile, vaultDir string) Config {
+	return Config{
+		VaultDir:      vaultDir,
+		ActiveProfile: profileName,
+		LLMURL:        strings.TrimRight(strings.TrimSpace(p.LLMURL), "/"),
+		Model:         strings.TrimSpace(p.Model),
+		APIKey:        strings.TrimSpace(p.APIKey),
+		MaxChars:      p.MaxChars,
+		Timeout:       time.Duration(p.TimeoutSec) * time.Second,
+		Concurrency:   p.Concurrency,
+	}
+}
+
+// Load resolves the vault directory, loads ~/.config/wiki/settings.json and .env
+// files, and constructs a Config with precedence:
+// CLI flags > process env > settings.json > .env > defaults.
 func Load(vaultOverride string) (Config, error) {
-	vaultDir, err := resolveVaultDir(vaultOverride)
+	settings, hasSettings, err := LoadSettings()
 	if err != nil {
 		return Config{}, err
 	}
 
-	// Load .env from vault's parent directory first, then current working directory.
-	// Existing process environment variables always take precedence.
-	loadDotEnv(filepath.Join(filepath.Dir(vaultDir), ".env"))
-	if cwd, err := os.Getwd(); err == nil {
-		loadDotEnv(filepath.Join(cwd, ".env"))
+	vaultDir, err := resolveVaultDir(vaultOverride, settings.VaultDir)
+	if err != nil {
+		return Config{}, err
 	}
 
-	maxChars, err := envInt("MAX_CHARS", DefaultMaxChars)
-	if err != nil {
-		return Config{}, fmt.Errorf("invalid MAX_CHARS: %w", err)
+	// Read .env files without mutating process env so precedence stays exact:
+	// process env > settings.json > .env > defaults.
+	dotEnv := make(map[string]string)
+	parseDotEnvInto(filepath.Join(filepath.Dir(vaultDir), ".env"), dotEnv)
+	if cwd, err := os.Getwd(); err == nil {
+		parseDotEnvInto(filepath.Join(cwd, ".env"), dotEnv)
 	}
-	timeoutSec, err := envInt("LLM_TIMEOUT", DefaultTimeoutSec)
-	if err != nil {
-		return Config{}, fmt.Errorf("invalid LLM_TIMEOUT: %w", err)
+
+	var active Profile
+	activeName := ""
+	if hasSettings {
+		active = settings.Active()
+		activeName = settings.ActiveProfile
 	}
-	concurrency, err := envInt("LLM_CONCURRENCY", DefaultConcurrency)
+
+	llmURL := resolveStr("LLM_URL", active.LLMURL, hasSettings, dotEnv, DefaultLLMURL)
+	model := resolveStr("MODEL_NAME", active.Model, hasSettings, dotEnv, DefaultModel)
+	apiKey := resolveStrAllowEmpty("LLM_API_KEY", active.APIKey, hasSettings, dotEnv, "")
+
+	maxChars, err := resolveInt("MAX_CHARS", active.MaxChars, hasSettings, dotEnv, DefaultMaxChars)
+	if err != nil || maxChars <= 0 {
+		return Config{}, fmt.Errorf("invalid MAX_CHARS: must be > 0")
+	}
+	timeoutSec, err := resolveInt("LLM_TIMEOUT", active.TimeoutSec, hasSettings, dotEnv, DefaultTimeoutSec)
+	if err != nil || timeoutSec <= 0 {
+		return Config{}, fmt.Errorf("invalid LLM_TIMEOUT: must be > 0")
+	}
+	concurrency, err := resolveInt("LLM_CONCURRENCY", active.Concurrency, hasSettings, dotEnv, DefaultConcurrency)
 	if err != nil || concurrency < 1 {
 		return Config{}, fmt.Errorf("invalid LLM_CONCURRENCY: must be >= 1")
 	}
 
 	return Config{
-		VaultDir:    vaultDir,
-		LLMURL:      strings.TrimRight(envStr("LLM_URL", DefaultLLMURL), "/"),
-		Model:       envStr("MODEL_NAME", DefaultModel),
-		APIKey:      envStr("LLM_API_KEY", ""),
-		MaxChars:    maxChars,
-		Timeout:     time.Duration(timeoutSec) * time.Second,
-		Concurrency: concurrency,
+		VaultDir:      vaultDir,
+		ActiveProfile: activeName,
+		LLMURL:        strings.TrimRight(llmURL, "/"),
+		Model:         model,
+		APIKey:        apiKey,
+		MaxChars:      maxChars,
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		Concurrency:   concurrency,
 	}, nil
 }
 
 // LoadDotEnv loads KEY=VALUE pairs from path into the process environment if
 // the variable is not already set. Missing files are ignored.
 func LoadDotEnv(path string) error {
+	m, err := parseDotEnv(path)
+	if err != nil {
+		return err
+	}
+	for k, v := range m {
+		if _, exists := os.LookupEnv(k); !exists {
+			_ = os.Setenv(k, v)
+		}
+	}
+	return nil
+}
+
+func parseDotEnv(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
+	out := make(map[string]string)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -116,20 +169,26 @@ func LoadDotEnv(path string) error {
 		if key == "" {
 			continue
 		}
-		if _, exists := os.LookupEnv(key); !exists {
-			_ = os.Setenv(key, val)
+		out[key] = val
+	}
+	return out, sc.Err()
+}
+
+func parseDotEnvInto(path string, dst map[string]string) {
+	m, err := parseDotEnv(path)
+	if err != nil || len(m) == 0 {
+		return
+	}
+	for k, v := range m {
+		if _, exists := dst[k]; !exists {
+			dst[k] = v
 		}
 	}
-	return sc.Err()
 }
 
-func loadDotEnv(path string) {
-	_ = LoadDotEnv(path)
-}
-
-func resolveVaultDir(override string) (string, error) {
-	if override != "" {
-		return filepath.Abs(expandHome(override))
+func resolveVaultDir(override, settingsVault string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		return filepath.Abs(expandHome(strings.TrimSpace(override)))
 	}
 	if envVault := strings.TrimSpace(os.Getenv("WIKI_VAULT")); envVault != "" {
 		return filepath.Abs(expandHome(envVault))
@@ -142,6 +201,11 @@ func resolveVaultDir(override string) (string, error) {
 		}
 	}
 
+	// Fallback to vault_dir saved in ~/.config/wiki/settings.json.
+	if sv := strings.TrimSpace(settingsVault); sv != "" {
+		return filepath.Abs(expandHome(sv))
+	}
+
 	// Fallback: walk upwards from executable directory.
 	if exe, err := os.Executable(); err == nil {
 		if realExe, err := filepath.EvalSymlinks(exe); err == nil {
@@ -152,7 +216,7 @@ func resolveVaultDir(override string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("vault directory not found (pass --vault or set WIKI_VAULT)")
+	return "", fmt.Errorf("vault directory not found (pass --vault, set WIKI_VAULT, or run 'wiki config set vault_dir <path>')")
 }
 
 func findVaultUpwards(start string) (string, bool) {
@@ -170,6 +234,11 @@ func findVaultUpwards(start string) (string, bool) {
 	}
 }
 
+// ExpandHome expands a leading ~ to the user's home directory.
+func ExpandHome(p string) string {
+	return expandHome(p)
+}
+
 func expandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -179,20 +248,52 @@ func expandHome(p string) string {
 	return p
 }
 
-func envStr(name, def string) string {
-	if v, ok := os.LookupEnv(name); ok {
-		v = strings.TrimSpace(v)
-		if v != "" {
+func resolveStr(envName, settingsVal string, hasSettings bool, dotEnv map[string]string, def string) string {
+	if v, ok := os.LookupEnv(envName); ok {
+		if v = strings.TrimSpace(v); v != "" {
 			return v
 		}
+	}
+	if hasSettings {
+		if v := strings.TrimSpace(settingsVal); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(dotEnv[envName]); v != "" {
+		return v
 	}
 	return def
 }
 
-func envInt(name string, def int) (int, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return def, nil
+func resolveStrAllowEmpty(envName, settingsVal string, hasSettings bool, dotEnv map[string]string, def string) string {
+	if v, ok := os.LookupEnv(envName); ok {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
 	}
-	return strconv.Atoi(v)
+	if hasSettings {
+		if v := strings.TrimSpace(settingsVal); v != "" {
+			return v
+		}
+		// If settings.json exists and active profile explicitly has empty API key,
+		// do not leak an unrelated .env API key into a local profile like ollama.
+		return ""
+	}
+	if v := strings.TrimSpace(dotEnv[envName]); v != "" {
+		return v
+	}
+	return def
+}
+
+func resolveInt(envName string, settingsVal int, hasSettings bool, dotEnv map[string]string, def int) (int, error) {
+	if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+		return strconv.Atoi(v)
+	}
+	if hasSettings && settingsVal > 0 {
+		return settingsVal, nil
+	}
+	if v := strings.TrimSpace(dotEnv[envName]); v != "" {
+		return strconv.Atoi(v)
+	}
+	return def, nil
 }

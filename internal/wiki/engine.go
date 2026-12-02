@@ -622,7 +622,7 @@ func (e *Engine) Query(ctx context.Context, question string, onToken func(string
 		if err != nil {
 			return QueryResult{}, err
 		}
-		parts = append(parts, fmt.Sprintf("### [[%s]]\n%s", title, strings.TrimSpace(body)))
+		parts = append(parts, fmt.Sprintf("### %s\n%s", title, strings.TrimSpace(body)))
 	}
 	contextText := llm.Clip(strings.Join(parts, "\n\n"), e.Config.MaxChars*2)
 	e.step("pages: %s", strings.Join(chosen, ", "))
@@ -632,7 +632,7 @@ func (e *Engine) Query(ctx context.Context, question string, onToken func(string
 		"%s\n\n---\nQuestion: %s\n\n"+
 			"Answer in the same language as the question, using ONLY the pages above. "+
 			"If they lack the information, state clearly what is missing. "+
-			"Cite the source page for every claim as [[Page Title]].",
+			"Write a clean, direct answer without [[...]] wiki link brackets (referenced pages are already shown separately).",
 		contextText, question,
 	)
 	answer, err := e.LLM.Ask(ctx, llm.Request{

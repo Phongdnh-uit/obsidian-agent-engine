@@ -8,7 +8,7 @@ Standalone Go engine, CLI, and interactive TUI for compiling, indexing, linting,
 - **OpenAI-compatible LLM client**: works with Ollama, `llama-server`, OpenAI, OpenRouter, DeepSeek, Groq, etc. via `.env`.
 - **Two-pass concurrent ingest**: pass 1 enumerates topics, pass 2 generates pages concurrently (`--concurrency` / `LLM_CONCURRENCY`) with retry backoff and `context.Context` cancellation.
 - **Index-first streaming query**: reads `index.md`, selects relevant pages, and streams answers live via SSE (filtering `<think>...</think>` reasoning blocks).
-- **Interactive Bubble Tea TUI**: Lazygit/Neovim-inspired workspace with 3 dedicated tabs (`Browse`, `Chat`, `Lint`), live Markdown rendering (`glamour`), Neovim-style yank (`y`/`Y` with Wayland `wl-copy` / X11 / OSC 52), `$EDITOR` integration, and a collapsible background job log drawer.
+- **Interactive Bubble Tea TUI**: Lazygit/Neovim-inspired workspace with 4 dedicated tabs (`Browse`, `Chat`, `Lint`, `Settings`), live Markdown rendering (`glamour`), Neovim-style yank (`y`/`Y` with Wayland `wl-copy` / X11 / OSC 52), `$EDITOR` integration, multi-profile LLM settings with live hot-reload, and a collapsible background job log drawer.
 
 ## Project Layout
 
@@ -41,13 +41,31 @@ engine/
 # Build binary into ./bin/wiki
 go-task build
 
-# Install into $GOPATH/bin (e.g. ~/go/bin/wiki)
+# Install locally into ~/.local/bin/wiki (also initializes ~/.config/wiki/settings.json)
+./install.sh
+
+# Or via go-task (override destination with INSTALL_DIR=/path/to/bin)
 go-task install
+go-task uninstall
 ```
 
 ## Configuration
 
-Place a `.env` file in the knowledge-base root (parent of `vault/`) or current working directory. Real environment variables always take precedence.
+Settings are stored in `~/.config/wiki/settings.json` (honoring `$XDG_CONFIG_HOME`, saved with `0600` permissions) and support multiple LLM profiles (`ollama`, `openai`, `openrouter`, `deepseek`, `groq`, or custom).
+
+Precedence (highest to lowest): CLI flags (`--vault`) > environment variables > `~/.config/wiki/settings.json` > `.env` > defaults.
+
+Manage settings from the TUI (`4 Settings` tab) or via CLI:
+
+```bash
+wiki config path                                   # show settings.json path
+wiki config show                                   # show active config & profiles
+wiki config add openrouter --preset openrouter     # add profile from preset
+wiki config use openrouter                         # switch active profile
+wiki config set api_key sk-...                     # set field on active profile
+wiki config set vault_dir ~/Documents/kb/vault     # set default vault for global use
+wiki config rm openrouter                          # remove a profile
+```
 
 | Variable | Default | Description |
 |---|---|---|
@@ -85,7 +103,7 @@ Press `?` in Normal mode (or `F1` from anywhere, including Insert mode) to open 
 
 | Scope | Key | Action |
 |---|---|---|
-| **Global** | `1` / `2` / `3` | Switch tabs: Browse / Chat / Lint |
+| **Global** | `1` / `2` / `3` / `4` | Switch tabs: Browse / Chat / Lint / Settings |
 | | `L` | Toggle background job log drawer |
 | | `ctrl+x` | Cancel running LLM / ingest job |
 | | `?` / `F1` | Toggle scrollable help modal |
@@ -103,6 +121,9 @@ Press `?` in Normal mode (or `F1` from anywhere, including Insert mode) to open 
 | | `s` / `c` | Save latest answer as synthesis / Clear chat |
 | **Lint** | `a` / `o` / `b` | Filter All / Orphans / Broken links |
 | | `Enter` / `e` / `r` | Jump to page in Browse / Edit in `$EDITOR` / Rescan |
+| **Settings** | `h`/`l`, `Tab` | Switch focus (Profiles / Form) |
+| | `Enter` / `a` / `d` | Activate profile / Add profile (preset via `Tab`) / Delete |
+| | `i` / `v` / `ctrl+s` / `t` | Edit field / Toggle API key visibility / Save & hot-reload / Test connection |
 
 ## Development
 

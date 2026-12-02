@@ -32,6 +32,7 @@ func (s *stubLLM) Ask(_ context.Context, req llm.Request) (string, error) {
 func setupTestModel(t *testing.T) *Model {
 	t.Helper()
 	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
 	wikiDir := filepath.Join(tmp, "20-wiki")
 	rawDir := filepath.Join(tmp, "10-raw", "notes")
 
@@ -92,6 +93,8 @@ func pressKey(m *Model, s string) tea.Cmd {
 		msg = tea.KeyMsg{Type: tea.KeyEsc}
 	case "tab":
 		msg = tea.KeyMsg{Type: tea.KeyTab}
+	case "ctrl+s":
+		msg = tea.KeyMsg{Type: tea.KeyCtrlS}
 	default:
 		msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 	}
@@ -183,7 +186,7 @@ func TestHelpLogDrawerAndDeleteConfirm(t *testing.T) {
 	}
 
 	// Smoke-test View() renders without panic across all tabs.
-	for _, k := range []string{"1", "2", "3"} {
+	for _, k := range []string{"1", "2", "3", "4"} {
 		pressKey(m, k)
 		if out := m.View(); out == "" {
 			t.Fatalf("empty view on tab %s", k)
@@ -240,5 +243,61 @@ func TestYankAndMarkdownRender(t *testing.T) {
 	pressKey(m, "?")
 	if m.showHelp {
 		t.Fatalf("expected help modal closed")
+	}
+}
+
+func TestSettingsTabProfilesAndHotReload(t *testing.T) {
+	m := setupTestModel(t)
+
+	// Switch to Tab 4 (Settings).
+	pressKey(m, "4")
+	if m.tab != tabSettings {
+		t.Fatalf("expected tabSettings, got %v", m.tab)
+	}
+
+	// Add a new profile "cloud" using OpenAI preset (tab once from ollama -> openai).
+	pressKey(m, "a")
+	if !m.settings.adding {
+		t.Fatalf("expected adding mode active")
+	}
+	for _, r := range "cloud" {
+		pressKey(m, string(r))
+	}
+	pressKey(m, "tab")
+	pressKey(m, "enter")
+	if m.settings.adding {
+		t.Fatalf("expected adding mode finished, notice=%q", m.notice)
+	}
+	if _, ok := m.settings.settings.Profiles["cloud"]; !ok {
+		t.Fatalf("expected profile 'cloud' added")
+	}
+
+	// Activate "cloud" (already selected after add) -> hot-reloads engine.
+	pressKey(m, "enter")
+	if m.settings.settings.ActiveProfile != "cloud" {
+		t.Fatalf("expected active profile 'cloud', got %q", m.settings.settings.ActiveProfile)
+	}
+	if m.engine.Config.Model != "gpt-4o-mini" || m.engine.LLM.Model() != "gpt-4o-mini" {
+		t.Fatalf("expected hot-reloaded model gpt-4o-mini, got cfg=%q llm=%q", m.engine.Config.Model, m.engine.LLM.Model())
+	}
+
+	// Switch to Form pane, move to Model field (index 1), edit to custom model, save with ctrl+s.
+	pressKey(m, "l")
+	pressKey(m, "j")
+	pressKey(m, "i")
+	m.settings.input.SetValue("gpt-4.1-mini")
+	pressKey(m, "ctrl+s")
+
+	if m.engine.Config.Model != "gpt-4.1-mini" || m.engine.LLM.Model() != "gpt-4.1-mini" {
+		t.Fatalf("expected saved & hot-reloaded model gpt-4.1-mini, got cfg=%q llm=%q", m.engine.Config.Model, m.engine.LLM.Model())
+	}
+
+	// Verify persisted to settings.json.
+	saved, exists, err := config.LoadSettings()
+	if err != nil || !exists {
+		t.Fatalf("LoadSettings failed: exists=%v err=%v", exists, err)
+	}
+	if saved.ActiveProfile != "cloud" || saved.Active().Model != "gpt-4.1-mini" {
+		t.Fatalf("unexpected persisted settings: %+v", saved)
 	}
 }

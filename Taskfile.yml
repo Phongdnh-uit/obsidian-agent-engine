@@ -19,9 +19,21 @@ tasks:
       - go build -ldflags "-s -w -X main.version={{.VERSION}}" -o {{.BIN_DIR}}/{{.BINARY}} ./cmd/wiki
 
   install:
-    desc: Install the wiki CLI binary into GOPATH/bin
+    desc: Build and install the wiki CLI binary into ~/.local/bin/wiki (override with INSTALL_DIR)
     cmds:
-      - go install -ldflags "-s -w -X main.version={{.VERSION}}" ./cmd/wiki
+      - |
+        DEST="${INSTALL_DIR:-$HOME/.local/bin}"
+        mkdir -p "$DEST"
+        go build -ldflags "-s -w -X main.version={{.VERSION}}" -o "$DEST/{{.BINARY}}" ./cmd/wiki
+        echo "Installed $DEST/{{.BINARY}}"
+
+  uninstall:
+    desc: Remove the installed wiki CLI binary from ~/.local/bin/wiki
+    cmds:
+      - |
+        DEST="${INSTALL_DIR:-$HOME/.local/bin}"
+        rm -f "$DEST/{{.BINARY}}"
+        echo "Removed $DEST/{{.BINARY}}"
 
   fmt:
     desc: Format all Go source files

@@ -32,6 +32,7 @@ Commands:
   delete <source>       remove wiki pages generated from a source file
   lint                  check orphans, broken links, and graph statistics
   reindex               rebuild index.md from 20-wiki/
+  config                manage ~/.config/wiki/settings.json and LLM profiles
   version               print engine version
 
 Global flags:
@@ -117,6 +118,8 @@ func run(args []string) int {
 		exitCode, err = cmdLint(newEngine, rest)
 	case "reindex":
 		err = cmdReindex(newEngine, rest)
+	case "config":
+		err = cmdConfig(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usageText)
 		return 2
