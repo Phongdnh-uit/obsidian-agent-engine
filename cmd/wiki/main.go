@@ -29,6 +29,7 @@ Commands:
   import <file.rnote>   transcribe a handwritten .rnote into 10-raw/notes/
   ingest <source>       extract a raw source file into wiki pages
   query <question...>   ask the wiki (reads index.md first, then drills into pages)
+  review [<topic>...]   spaced-repetition review of pages due today
   delete <source>       remove wiki pages generated from a source file
   lint                  check orphans, broken links, and graph statistics
   reindex               rebuild index.md from 20-wiki/
@@ -112,6 +113,8 @@ func run(args []string) int {
 		err = cmdIngest(ctx, newEngine, rest)
 	case "query":
 		err = cmdQuery(ctx, newEngine, rest)
+	case "review":
+		err = cmdReview(ctx, newEngine, rest)
 	case "delete":
 		err = cmdDelete(newEngine, rest)
 	case "lint":

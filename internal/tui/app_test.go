@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -299,5 +301,225 @@ func TestSettingsTabProfilesAndHotReload(t *testing.T) {
 	}
 	if saved.ActiveProfile != "cloud" || saved.Active().Model != "gpt-4.1-mini" {
 		t.Fatalf("unexpected persisted settings: %+v", saved)
+	}
+}
+
+// drainCmd runs a tea.Cmd and feeds every resulting message back into the
+// model, following batches, so a background job's messages are applied the way
+// the Bubble Tea runtime would apply them.
+func drainCmd(t *testing.T, m *Model, cmd tea.Cmd, limit int) {
+	t.Helper()
+	for i := 0; cmd != nil && i < limit; i++ {
+		msg := cmd()
+		if msg == nil {
+			return
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			cmd = nil
+			for _, sub := range batch {
+				drainCmd(t, m, sub, limit)
+			}
+			continue
+		}
+		_, cmd = m.Update(msg)
+	}
+}
+
+// Tab 5 Review: the due list loads without the LLM, a session runs with one
+// generation call and one grading call, and the schedule lands in 30-review/.
+func TestReviewTabSessionAndGrading(t *testing.T) {
+	m := setupTestModel(t)
+
+	var makeCalls, gradeCalls int
+	m.engine.LLM = &reviewStubLLM{make: &makeCalls, grade: &gradeCalls}
+
+	// Switching to the tab scans the due list; both pages are new, so both due.
+	drainCmd(t, m, pressKey(m, "5"), 10)
+	if m.tab != tabReview {
+		t.Fatalf("key 5 did not open the Review tab, got %v", m.tab)
+	}
+	if len(m.review.due) != 2 {
+		t.Fatalf("due = %d pages, want 2", len(m.review.due))
+	}
+	if makeCalls != 0 || gradeCalls != 0 {
+		t.Errorf("scanning the due list must not call the LLM (make=%d grade=%d)", makeCalls, gradeCalls)
+	}
+	if view := m.View(); !strings.Contains(view, "5 Review") {
+		t.Error("header is missing the Review tab")
+	}
+
+	// s starts the session: one generation call for every page.
+	drainCmd(t, m, pressKey(m, "s"), 20)
+	if m.review.phase != reviewAnswering {
+		t.Fatalf("phase = %v after starting, want reviewAnswering", m.review.phase)
+	}
+	if makeCalls != 1 {
+		t.Errorf("card generation used %d calls, want 1", makeCalls)
+	}
+	if len(m.review.sess.Cards) != 3 {
+		t.Fatalf("got %d cards, want 3", len(m.review.sess.Cards))
+	}
+
+	// ctrl+r reveals the reference answer without leaving answering mode.
+	pressKey(m, "ctrl+r")
+	if !m.review.showRef {
+		t.Error("ctrl+r did not reveal the reference answer")
+	}
+	if !strings.Contains(m.View(), "Đáp án tham chiếu") {
+		t.Error("revealed answer is not rendered")
+	}
+	pressKey(m, "ctrl+r")
+
+	// Answer the first card, then end early with ctrl+s: the remaining cards
+	// stay blank and must score 0.
+	for _, r := range "dung roi" {
+		pressKey(m, string(r))
+	}
+	if got := m.review.input.Value(); got != "dung roi" {
+		t.Fatalf("typed answer = %q, want %q", got, "dung roi")
+	}
+	drainCmd(t, m, pressKey(m, "ctrl+s"), 20)
+
+	if gradeCalls != 1 {
+		t.Errorf("grading used %d calls, want 1", gradeCalls)
+	}
+	if m.review.phase != reviewResults {
+		t.Fatalf("phase = %v after grading, want reviewResults", m.review.phase)
+	}
+	if m.review.answers[0] != "dung roi" {
+		t.Errorf("answers[0] = %q, want the typed answer", m.review.answers[0])
+	}
+	for i := 1; i < len(m.review.answers); i++ {
+		if m.review.answers[i] != "" {
+			t.Errorf("answers[%d] = %q, want blank after ending early", i, m.review.answers[i])
+		}
+		if m.review.scores[i].Quality != 0 {
+			t.Errorf("scores[%d] = %d, want 0 for a blank answer", i, m.review.scores[i].Quality)
+		}
+	}
+	if len(m.review.updated) == 0 {
+		t.Error("no page schedule was updated")
+	}
+	if view := m.View(); !strings.Contains(view, "Lịch ôn tiếp") {
+		t.Error("results view is missing the next-review schedule")
+	}
+
+	// The schedule is persisted under 30-review/, not in the wiki.
+	if _, err := os.Stat(m.engine.Config.ReviewStatePath()); err != nil {
+		t.Errorf("state.json not written: %v", err)
+	}
+	entries, err := os.ReadDir(m.engine.Config.ReviewCardsDir())
+	if err != nil || len(entries) == 0 {
+		t.Errorf("session cards not written to 30-review/cards: %v", err)
+	}
+}
+
+// ctrl+x must stay the global job-cancel key, so the Review tab may not claim
+// it: this guards the fix for the key that silently did nothing.
+func TestReviewTabCtrlXStaysGlobalCancel(t *testing.T) {
+	m := setupTestModel(t)
+	var makeCalls, gradeCalls int
+	m.engine.LLM = &reviewStubLLM{make: &makeCalls, grade: &gradeCalls}
+
+	drainCmd(t, m, pressKey(m, "5"), 10)
+	drainCmd(t, m, pressKey(m, "s"), 20)
+	if m.review.phase != reviewAnswering {
+		t.Fatalf("phase = %v, want reviewAnswering", m.review.phase)
+	}
+
+	pressKey(m, "ctrl+x")
+	if m.review.phase != reviewAnswering {
+		t.Errorf("ctrl+x changed the review phase to %v; it belongs to job cancel", m.review.phase)
+	}
+	if gradeCalls != 0 {
+		t.Errorf("ctrl+x triggered grading (%d calls); the session key is ctrl+s", gradeCalls)
+	}
+
+	// The advertised key must be the one that works.
+	for _, hint := range []string{m.contextHint(), m.helpContent()} {
+		if strings.Contains(hint, "ctrl+x: kết phiên") || strings.Contains(hint, "ctrl+x kết phiên") {
+			t.Error("UI still advertises ctrl+x for ending a review session")
+		}
+	}
+}
+
+type reviewStubLLM struct {
+	make  *int
+	grade *int
+}
+
+func (s *reviewStubLLM) Model() string { return "stub-model" }
+
+func (s *reviewStubLLM) Ask(_ context.Context, req llm.Request) (string, error) {
+	switch {
+	case strings.Contains(req.System, "You write recall questions"):
+		*s.make++
+		return `[{"page":"Alpha","question":"Alpha la gi?","answer":"mot concept"},
+		         {"page":"Alpha","question":"Alpha tro toi dau?","answer":"Beta"},
+		         {"page":"Beta","question":"Beta la gi?","answer":"target"}]`, nil
+	case strings.Contains(req.System, "You grade a learner"):
+		*s.grade++
+		var out []string
+		for i, block := range strings.Split(req.Prompt, "\n\n---\n\n") {
+			q := 4
+			if strings.Contains(block, "learner answer: \n") || strings.HasSuffix(block, "learner answer:") {
+				q = 0
+			}
+			out = append(out, fmt.Sprintf(`{"index":%d,"quality":%d,"missing":""}`, i, q))
+		}
+		return "[" + strings.Join(out, ",") + "]", nil
+	}
+	return "", nil
+}
+
+// Results view: 1-4 override the model's score instead of switching tabs, and
+// the schedule is recomputed from the session baseline rather than advanced.
+func TestReviewTabScoreOverrideAndOpenPage(t *testing.T) {
+	m := setupTestModel(t)
+	var makeCalls, gradeCalls int
+	m.engine.LLM = &reviewStubLLM{make: &makeCalls, grade: &gradeCalls}
+
+	drainCmd(t, m, pressKey(m, "5"), 10)
+	drainCmd(t, m, pressKey(m, "s"), 20)
+	for range m.review.sess.Cards {
+		for _, r := range "tra loi" {
+			pressKey(m, string(r))
+		}
+		drainCmd(t, m, pressKey(m, "enter"), 20)
+	}
+	if m.review.phase != reviewResults {
+		t.Fatalf("phase = %v, want reviewResults", m.review.phase)
+	}
+	before := m.review.updated[m.review.sess.Cards[0].PageTitle]
+
+	// Digit keys must not leave the Review tab here.
+	drainCmd(t, m, pressKey(m, "1"), 10)
+	if m.tab != tabReview {
+		t.Fatalf("key 1 switched to tab %v; results view needs it for overrides", m.tab)
+	}
+	if got := m.review.scores[0].Quality; got != 0 {
+		t.Errorf("override key 1 (again) set quality %d, want 0", got)
+	}
+	if !m.review.overridden {
+		t.Error("override was not recorded")
+	}
+	if gradeCalls != 1 {
+		t.Errorf("overriding a score cost %d grading calls, want no extra LLM call", gradeCalls)
+	}
+
+	// Recomputed from the baseline: a reset page must be back at 1 day.
+	after := m.review.updated[m.review.sess.Cards[0].PageTitle]
+	if after.Reps != 0 || after.IntervalDays != 1 {
+		t.Errorf("after override = %+v, want reset to 1 day (before: %+v)", after, before)
+	}
+
+	// o opens the card's page in Browse.
+	pressKey(m, "j")
+	pressKey(m, "o")
+	if m.tab != tabBrowse {
+		t.Errorf("o did not jump to Browse, tab = %v", m.tab)
+	}
+	if !strings.Contains(m.browse.currentRel, "20-wiki/") {
+		t.Errorf("Browse opened %q, want a 20-wiki page", m.browse.currentRel)
 	}
 }

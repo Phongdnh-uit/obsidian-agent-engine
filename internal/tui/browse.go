@@ -113,8 +113,8 @@ func collectPageLinks(meta parser.Meta, body, relPath string, g *graph.Graph) []
 		}
 		seenOut[target] = true
 		var targetRel string
-		if pm, ok := g.Metas[target]; ok {
-			targetRel = filepath.ToSlash(filepath.Join("20-wiki", pm.RelPath))
+		if canonical, ok := g.Resolve(target); ok {
+			targetRel = filepath.ToSlash(filepath.Join("20-wiki", g.Metas[canonical].RelPath))
 		}
 		result = append(result, pageLink{
 			Kind:    "out",
@@ -129,7 +129,7 @@ func collectPageLinks(meta parser.Meta, body, relPath string, g *graph.Graph) []
 			continue
 		}
 		for _, t := range targets {
-			if t == title {
+			if canonical, ok := g.Resolve(t); ok && canonical == title {
 				if pm, ok := g.Metas[srcTitle]; ok {
 					backlinks = append(backlinks, pageLink{
 						Kind:    "back",

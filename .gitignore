@@ -15,3 +15,6 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Planning artifacts (khong commit theo quyet dinh q8)
+.artifact/spaced-review/

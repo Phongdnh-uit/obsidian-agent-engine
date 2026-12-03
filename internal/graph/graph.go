@@ -19,6 +19,22 @@ type Graph struct {
 	Titles   map[string]struct{}
 	Outgoing map[string][]string
 	Metas    map[string]PageMeta
+
+	// byLower maps a lowercased title to its canonical form, so links resolve
+	// even when the LLM writes "Routing And Navigation" for "Routing and
+	// Navigation". Exact matches always win over a case-insensitive one.
+	byLower map[string]string
+}
+
+// Resolve maps a [[link]] target to the canonical title of the page it points
+// at, matching exactly first and ignoring case second. ok is false when no
+// page matches.
+func (g *Graph) Resolve(target string) (string, bool) {
+	if _, exact := g.Titles[target]; exact {
+		return target, true
+	}
+	canonical, ok := g.byLower[strings.ToLower(target)]
+	return canonical, ok
 }
 
 // BrokenLink records a link from Source to a non-existent Target page.
@@ -46,6 +62,7 @@ func Build(wikiDir string) (*Graph, error) {
 		Titles:   make(map[string]struct{}, len(pages)),
 		Outgoing: make(map[string][]string, len(pages)),
 		Metas:    make(map[string]PageMeta, len(pages)),
+		byLower:  make(map[string]string, len(pages)),
 	}
 	for _, p := range pages {
 		title := p.Meta.Get("title")
@@ -53,6 +70,9 @@ func Build(wikiDir string) (*Graph, error) {
 			title = strings.TrimSuffix(filepath.Base(p.RelPath), ".md")
 		}
 		g.Titles[title] = struct{}{}
+		if lower := strings.ToLower(title); g.byLower[lower] == "" {
+			g.byLower[lower] = title
+		}
 		g.Outgoing[title] = parser.Links(p.Body)
 		g.Metas[title] = PageMeta{
 			RelPath: p.RelPath,
@@ -75,9 +95,9 @@ func Analyze(g *Graph) Report {
 	for src, targets := range g.Outgoing {
 		totalLinks += len(targets)
 		for _, target := range targets {
-			if _, exists := inbound[target]; exists {
-				if target != src {
-					inbound[target]++
+			if canonical, ok := g.Resolve(target); ok {
+				if canonical != src {
+					inbound[canonical]++
 				}
 			} else {
 				brokenSet[BrokenLink{Source: src, Target: target}] = struct{}{}

@@ -40,11 +40,15 @@ func New(cfg config.Config, client llm.Client) *Engine {
 }
 
 func (e *Engine) today() string {
-	now := time.Now
+	return e.now().Format("2006-01-02")
+}
+
+// now returns the engine's clock, which tests override via Now.
+func (e *Engine) now() time.Time {
 	if e.Now != nil {
-		now = e.Now
+		return e.Now()
 	}
-	return now().Format("2006-01-02")
+	return time.Now()
 }
 
 func (e *Engine) step(format string, args ...any) {
@@ -555,29 +559,30 @@ type QueryResult struct {
 	Pages    []string
 }
 
-// Query answers a question using index-first page selection and streams the
-// answer tokens via onToken (if non-nil).
-func (e *Engine) Query(ctx context.Context, question string, onToken func(string)) (QueryResult, error) {
+// pickPages runs index-first page selection: it reads index.md, asks the model
+// which pages are relevant to question, and resolves the answer back to
+// canonical page titles. Shared by Query and ReviewPick, which differ only in
+// what they do with the chosen pages.
+func (e *Engine) pickPages(ctx context.Context, question string, maxPages int, stepLabel string) (*graph.Graph, []string, error) {
 	if _, err := os.Stat(e.Config.IndexPath()); err != nil {
-		return QueryResult{}, fmt.Errorf("index.md not found; run 'wiki reindex' first")
+		return nil, nil, fmt.Errorf("index.md not found; run 'wiki reindex' first")
 	}
 
 	_, indexBody, err := parser.ReadPage(e.Config.IndexPath())
 	if err != nil {
-		return QueryResult{}, err
+		return nil, nil, err
 	}
 
 	e.step("reading index.md and page graph")
 	g, err := graph.Build(e.Config.WikiDir())
 	if err != nil {
-		return QueryResult{}, err
+		return nil, nil, err
 	}
 	if len(g.Titles) == 0 {
-		return QueryResult{}, fmt.Errorf("wiki has no pages yet; run 'wiki ingest <source_file>' first")
+		return nil, nil, fmt.Errorf("wiki has no pages yet; run 'wiki ingest <source_file>' first")
 	}
 
-	// Step 1: index-first selection.
-	e.step("step 1/2: picking pages from %d (%s)", len(g.Titles), e.LLM.Model())
+	e.step("%s: picking pages from %d (%s)", stepLabel, len(g.Titles), e.LLM.Model())
 	pickPrompt := fmt.Sprintf(
 		"Wiki index:\n\n%s\n\n---\nQuestion: %s\n\n"+
 			"Pick the %d most relevant pages (fewer only if the index has fewer). "+
@@ -585,7 +590,7 @@ func (e *Engine) Query(ctx context.Context, question string, onToken func(string
 			"supporting detail the question needs, such as templates, example sentences, "+
 			"vocabulary, formulas or related sub-topics. Output ONE PAGE TITLE PER LINE, "+
 			"copied exactly from the index. No numbering, no explanation.",
-		indexBody, question, MaxQueryPages,
+		indexBody, question, maxPages,
 	)
 	pick, err := e.LLM.Ask(ctx, llm.Request{
 		Prompt:      pickPrompt,
@@ -593,25 +598,35 @@ func (e *Engine) Query(ctx context.Context, question string, onToken func(string
 		Temperature: DefaultTemperature,
 	})
 	if err != nil {
-		return QueryResult{}, fmt.Errorf("step 1 (pick pages) failed: %w", err)
+		return nil, nil, fmt.Errorf("picking pages failed: %w", err)
 	}
 
-	titleMap := make(map[string]string, len(g.Titles))
-	for t := range g.Titles {
-		titleMap[strings.ToLower(t)] = t
-	}
 	var chosen []string
 	for _, line := range strings.Split(pick, "\n") {
 		name := strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "-*[]# "))
-		if realTitle, ok := titleMap[strings.ToLower(name)]; ok && !containsString(chosen, realTitle) {
+		if realTitle, ok := g.Resolve(name); ok && !containsString(chosen, realTitle) {
 			chosen = append(chosen, realTitle)
-			if len(chosen) >= MaxQueryPages {
+			if len(chosen) >= maxPages {
 				break
 			}
 		}
 	}
 	if len(chosen) == 0 {
-		return QueryResult{}, fmt.Errorf("model failed to pick any page from index; response:\n%s", truncateRunes(pick, 400))
+		return nil, nil, fmt.Errorf("model failed to pick any page from index; response:\n%s", truncateRunes(pick, 400))
+	}
+	return g, chosen, nil
+}
+
+// Query answers a question using index-first page selection and streams the
+// answer tokens via onToken (if non-nil).
+func (e *Engine) Query(ctx context.Context, question string, onToken func(string)) (QueryResult, error) {
+	if _, err := os.Stat(e.Config.IndexPath()); err != nil {
+		return QueryResult{}, fmt.Errorf("index.md not found; run 'wiki reindex' first")
+	}
+
+	g, chosen, err := e.pickPages(ctx, question, MaxQueryPages, "step 1/2")
+	if err != nil {
+		return QueryResult{}, err
 	}
 
 	// Step 2: load chosen pages and answer.

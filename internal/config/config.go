@@ -40,6 +40,21 @@ func (c Config) IndexPath() string {
 	return filepath.Join(c.VaultDir, "index.md")
 }
 
+// ReviewDir returns the path to 30-review inside the vault.
+func (c Config) ReviewDir() string {
+	return filepath.Join(c.VaultDir, "30-review")
+}
+
+// ReviewStatePath returns the path to the spaced-repetition state file.
+func (c Config) ReviewStatePath() string {
+	return filepath.Join(c.ReviewDir(), "state.json")
+}
+
+// ReviewCardsDir returns the directory holding the last session's cards.
+func (c Config) ReviewCardsDir() string {
+	return filepath.Join(c.ReviewDir(), "cards")
+}
+
 // LogPath returns the path to log.md inside the vault.
 func (c Config) LogPath() string {
 	return filepath.Join(c.VaultDir, "log.md")

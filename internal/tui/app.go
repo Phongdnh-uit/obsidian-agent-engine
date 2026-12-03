@@ -17,6 +17,7 @@ import (
 	"wiki-engine/internal/config"
 	"wiki-engine/internal/graph"
 	"wiki-engine/internal/llm"
+	"wiki-engine/internal/review"
 	"wiki-engine/internal/wiki"
 )
 
@@ -27,6 +28,7 @@ const (
 	tabChat
 	tabLint
 	tabSettings
+	tabReview
 )
 
 // Async messages from background jobs and external processes.
@@ -44,6 +46,21 @@ type (
 		reload  bool
 	}
 	editorDoneMsg struct{ err error }
+	reviewScanMsg struct {
+		due      []review.PageRef
+		sourceOf map[string]string
+		err      error
+	}
+	reviewSessionMsg struct {
+		sess wiki.Session
+		err  error
+	}
+	reviewGradedMsg struct {
+		scores  []wiki.CardScore
+		updated map[string]review.PageState
+		err     error
+		regrade bool
+	}
 )
 
 type confirmModal struct {
@@ -61,6 +78,7 @@ type Model struct {
 	chat     chatState
 	lint     lintState
 	settings settingsState
+	review   reviewState
 
 	width  int
 	height int
@@ -100,12 +118,21 @@ func NewModel(eng *wiki.Engine) *Model {
 		chat:         newChatState(),
 		lint:         newLintState(),
 		settings:     newSettingsState(eng.Config),
+		review:       newReviewState(),
 		spinner:      sp,
 		width:        100,
 		height:       32,
 		helpViewport: viewport.New(68, 20),
 		yankFn:       yankToClipboard,
 	}
+	// The CLI wires OnStep/OnRetry to stderr; under the TUI those writes land
+	// on top of the rendered frame and look like a crash. startJob rewires
+	// both to the job channel.
+	eng.OnStep = nil
+	if c, ok := eng.LLM.(*llm.OpenAIClient); ok {
+		c.OnRetry = nil
+	}
+
 	m.reloadVault()
 	m.chat.refreshHistory(false)
 	m.appendLog(fmt.Sprintf("vault: %s | model: %s", eng.Config.VaultDir, eng.Config.Model))
@@ -157,6 +184,9 @@ func (m *Model) isTextInputActive() bool {
 		return true
 	}
 	if m.tab == tabSettings && (m.settings.editing || m.settings.adding) {
+		return true
+	}
+	if m.tab == tabReview && (m.review.editTopic || m.review.phase == reviewAnswering) {
 		return true
 	}
 	return false
@@ -219,6 +249,48 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reloadVault()
 		}
 		return m, nil
+
+	case reviewScanMsg:
+		if msg.err != nil {
+			m.notice = fmt.Sprintf("review scan failed: %v", msg.err)
+			return m, nil
+		}
+		m.review.setDue(msg.due, msg.sourceOf)
+		return m, nil
+
+	case reviewSessionMsg:
+		if msg.err != nil {
+			m.notice = msg.err.Error()
+			m.review.lastErr = msg.err.Error()
+			m.review.phase = reviewIdle
+			return m, waitJobMsg(m.jobCh)
+		}
+		m.review.startSession(msg.sess)
+		return m, waitJobMsg(m.jobCh)
+
+	case reviewGradedMsg:
+		if msg.err != nil {
+			m.notice = msg.err.Error()
+			m.review.lastErr = msg.err.Error()
+			if msg.regrade {
+				return m, nil
+			}
+			// The schedule was not written, so pressing Enter grades again;
+			// FinishSession recomputes from the session baseline, so a retry
+			// cannot double-advance a page.
+			m.notice += " — Enter để chấm lại"
+			return m, waitJobMsg(m.jobCh)
+		}
+		m.review.lastErr = ""
+		if msg.regrade {
+			// Keep the cursor and the overridden scores; only the schedule moved.
+			m.review.updated = msg.updated
+			m.review.refreshResults()
+			m.notice = "đã tính lại lịch theo điểm bạn chấm"
+			return m, m.startReviewScan()
+		}
+		m.review.setResults(msg.scores, msg.updated)
+		return m, tea.Batch(waitJobMsg(m.jobCh), m.startReviewScan())
 
 	case editorDoneMsg:
 		if msg.err != nil {
@@ -306,6 +378,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleTextInputKey(msg)
 	}
 
+	// The Review results view claims 1-4 for score overrides, so it must be
+	// asked before the global digit-to-tab bindings below.
+	if m.tab == tabReview && m.review.phase == reviewResults {
+		switch key {
+		case "1", "2", "3", "4":
+			return m.handleReviewKey(key)
+		}
+	}
+
 	// Global Normal-mode keys.
 	switch key {
 	case "q":
@@ -331,6 +412,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "4":
 		m.tab = tabSettings
 		return m, nil
+	case "5":
+		m.tab = tabReview
+		return m, m.startReviewScan()
 	}
 
 	switch m.tab {
@@ -342,6 +426,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleLintKey(key)
 	case tabSettings:
 		return m.handleSettingsKey(key)
+	case tabReview:
+		return m.handleReviewKey(key)
 	}
 	return m, nil
 }
@@ -396,6 +482,10 @@ func (m *Model) handleTextInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if m.tab == tabSettings {
 		return m.handleSettingsTextInput(msg)
+	}
+
+	if m.tab == tabReview {
+		return m.handleReviewTextInput(msg)
 	}
 
 	return m, nil
@@ -815,6 +905,16 @@ func (m *Model) startJob(label string, reloadOnDone bool, fn func(ctx context.Co
 		default:
 		}
 	}
+	// Backoff between LLM retries is minutes long; without this the spinner
+	// sits on the same step and the app looks hung.
+	if c, ok := m.engine.LLM.(*llm.OpenAIClient); ok {
+		c.OnRetry = func(code int, wait time.Duration) {
+			select {
+			case ch <- jobStepMsg{line: fmt.Sprintf("LLM HTTP %d, thử lại sau %s (ctrl+x để huỷ)", code, wait)}:
+			default:
+			}
+		}
+	}
 
 	go func() {
 		defer close(ch)
@@ -1146,6 +1246,8 @@ func (m *Model) View() string {
 		body = m.lint.render(m.width, bodyH)
 	case tabSettings:
 		body = m.settings.render(m.width, bodyH)
+	case tabReview:
+		body = m.review.render(m.width, bodyH)
 	}
 
 	parts := []string{header, body}
@@ -1178,6 +1280,7 @@ func (m *Model) renderHeader() string {
 		tabBtn(tabChat, "2 Chat"),
 		tabBtn(tabLint, "3 Lint"),
 		tabBtn(tabSettings, "4 Settings"),
+		tabBtn(tabReview, "5 Review"),
 	)
 	meta := styleHeaderMeta.Render(fmt.Sprintf("%s · %d pages", m.engine.Config.Model, m.lint.report.Total))
 	gap := max(1, m.width-lipgloss.Width(left)-lipgloss.Width(meta))
@@ -1266,6 +1369,17 @@ func (m *Model) contextHint() string {
 			return styleAccent.Render("EDIT: Enter commit · ctrl+s save & apply · Esc cancel")
 		}
 		return styleMuted.Render("h/l pane · j/k move · Enter activate/edit · a add · d del · v key · ctrl+s save · t test")
+	case tabReview:
+		switch m.review.phase {
+		case reviewAnswering:
+			return styleAccent.Render("TRẢ LỜI: Enter thẻ sau · ctrl+r đáp án · ctrl+s kết phiên & chấm")
+		case reviewResults:
+			return styleMuted.Render("j/k chọn thẻ · 1-4 tự chấm lại · o mở page · s phiên mới · ? help")
+		}
+		if m.review.editTopic {
+			return styleAccent.Render("CHỦ ĐỀ: Enter bắt đầu · Esc huỷ")
+		}
+		return styleMuted.Render("s bắt đầu phiên · t chủ đề · r quét lại · j/k move · ? help")
 	}
 	return ""
 }
@@ -1324,6 +1438,22 @@ func (m *Model) helpContent() string {
 		"  v                Hiện/ẩn API Key",
 		"  ctrl+s           Lưu vào ~/.config/wiki/settings.json & áp dụng ngay",
 		"  t                Kiểm tra kết nối tới endpoint LLM hiện tại",
+		"",
+		styleAccent.Bold(true).Render("Tab 5 · Review (Ôn lại kiến thức - spaced repetition)"),
+		"  Mỗi phiên: 1 lượt LLM sinh thẻ + 1 lượt gom chấm ở cuối phiên.",
+		"  Đặt chủ đề (t) thì tốn thêm 1 lượt nữa để LLM chọn page từ index.md.",
+		"  Lịch ôn theo SM-2, tính cho từng PAGE, lưu ở vault/30-review/state.json",
+		"  s                Bắt đầu phiên ôn (tối đa 5 page tới hạn mỗi phiên)",
+		"  t                Đặt chủ đề muốn ôn (LLM chọn page từ index.md, rồi lọc theo lịch)",
+		"  r                Quét lại danh sách page tới hạn (không gọi LLM)",
+		"  Enter            Lưu câu trả lời, qua thẻ sau; thẻ cuối thì chấm cả phiên",
+		"  ctrl+r           Hiện/ẩn đáp án tham chiếu của thẻ đang trả lời",
+		"  ctrl+s           Kết phiên sớm và chấm; thẻ chưa trả lời tính 0 điểm",
+		"                   (ctrl+x không dùng được: nó là phím huỷ job toàn cục)",
+		"  j/k              Chọn thẻ trong bảng kết quả · g/G, ^d/^u cuộn",
+		"  1/2/3/4          Tự chấm lại thẻ đang chọn (again/hard/good/easy)",
+		"                   Lịch tính lại từ mốc đầu phiên nên không bị cộng dồn",
+		"  o                Mở page của thẻ đang chọn trong Tab 1 (Browse)",
 	}, "\n")
 }
 

@@ -212,7 +212,9 @@ func (c *OpenAIClient) Ask(ctx context.Context, req Request) (string, error) {
 		detail := string(detailBytes)
 
 		if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
-			wait := time.Duration(5*(1<<attempt)) * time.Second
+			// 1/2/4/8s: 15s total, short enough that a dead endpoint
+			// reports back instead of looking hung.
+			wait := time.Duration(1<<attempt) * time.Second
 			if c.OnRetry != nil {
 				c.OnRetry(resp.StatusCode, wait)
 			}
